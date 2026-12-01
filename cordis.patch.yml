@@ -1,0 +1,17 @@
+# dsh-session-messaging bundle patch
+#
+# 安装后 dsh 启动时自动加载，向宿主插入 session-messaging 插件行。
+# 不注入任何事件/工具之外的全球状态；不含密钥，可安全提交。
+
+- insert:
+    - id: session-messaging
+      name: '@local/dsh-session-messaging'
+      config:
+        # 等对方回话的上限（毫秒）；超时只提示，不重试
+        replyTimeoutMs: 600000
+        # session_find / session_search 最多返回候选数
+        maxCandidates: 5
+        # 回复正文最多转发字符数
+        replyChars: 4000
+        # 是否注入「跨会话协作」系统提示段
+        promptSection: true

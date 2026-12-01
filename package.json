@@ -1,0 +1,41 @@
+{
+  "name": "@local/dsh-session-messaging",
+  "version": "0.2.0",
+  "description": "Cross-session delegation for DeepSeek Harness: session_find / session_search / session_send / session_reply. Lets one session hand work to another (queued when busy) and receive the answer back, with isolated contexts.",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": {
+      "import": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "session",
+    "handoff"
+  ],
+  "license": "MIT",
+  "author": "denghy10-png",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/denghy10-png/dsh-session-messaging.git"
+  },
+  "homepage": "https://github.com/denghy10-png/dsh-session-messaging#readme",
+  "bugs": {
+    "url": "https://github.com/denghy10-png/dsh-session-messaging/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
