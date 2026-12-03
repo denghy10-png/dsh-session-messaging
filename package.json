@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-session-messaging",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Cross-session delegation for DeepSeek Harness: session_find / session_search / session_send / session_reply. Lets one session hand work to another (queued when busy) and receive the answer back, with isolated contexts.",
   "type": "module",
   "main": "./lib/index.js",

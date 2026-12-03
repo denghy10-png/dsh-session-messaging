@@ -15,3 +15,11 @@
         replyChars: 4000
         # 是否注入「跨会话协作」系统提示段
         promptSection: true
+        # 发件箱放行检查的轮询间隔（毫秒）
+        mergePollMs: 500
+        # 同一对会话之间：对方在途那条最多压多久就兜底强投（毫秒）
+        mergeMaxHoldMs: 120000
+        # 同一对会话之间：最多攒几条未读未发，超了直接拒绝
+        maxPendingMessages: 6
+        # 同一对会话之间：最多攒多少字符，超了直接拒绝
+        maxPendingChars: 8000

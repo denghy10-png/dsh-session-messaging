@@ -25,6 +25,13 @@ const {
   rememberSender,
   defaultReplyTarget,
   consumeSender,
+  slotKey,
+  slotOf,
+  pendingOf,
+  pendingCharsOf,
+  joinParts,
+  assertWithinCap,
+  outstandingSettled,
 } = __test;
 
 // ── 宿主真实事件形状（@deepseek-ai/dsh-session 的 SessionEventMap） ──
@@ -710,3 +717,174 @@ test('readTitleFromProjectionCache：从投影缓存读软件端显示的标题'
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+// ── 单槽发件箱（2026-12-03：连发不再各占一轮） ──
+
+/** 目标替身：每条 followup 后异步跑一轮（turn/start → user/message → assistant → turn/end） */
+function makeRunTarget({ turnDelay = 5, runs = true } = {}) {
+  const send = [];
+  const events = [];
+  let turn = 0;
+  const target = {
+    id: 's2',
+    status: 'idle',
+    session: { snapshotEvents: () => events },
+    followup: (m) => {
+      send.push(m);
+      if (!runs) return;
+      turn += 1;
+      const t = turn;
+      setTimeout(() => {
+        events.push(evTurnStart(t));
+        events.push(evUserMessage(m.id));
+        events.push(evAssistant(t, `第 ${t} 轮跑完`));
+        events.push(evTurnEnd(t));
+      }, turnDelay);
+    },
+    whenIdle: async () => {},
+  };
+  return { target, send, events };
+}
+
+test('joinParts：单条原样透传，多条加分段标题并要求「后一条覆盖前一条」', () => {
+  assert.equal(joinParts([]), '');
+  assert.equal(joinParts(['只有一条']), '只有一条');
+  const merged = joinParts(['第一件事', '第二件事', '第三件事']);
+  assert.match(merged, /连续发出的 3 条/);
+  assert.match(merged, /后一条覆盖前一条/);
+  assert.match(merged, /第 1\/3 条/);
+  assert.match(merged, /第 3\/3 条/);
+  assert.ok(merged.indexOf('第一件事') < merged.indexOf('第三件事'), '保持发送顺序');
+  // 空白条目不算一条
+  assert.equal(joinParts(['只有一条', '   ']), '只有一条');
+});
+
+test('assertWithinCap：超条数/字符上限直接拒绝，错误里给出上限与「压成一条」', () => {
+  const state = { outbox: new Map() };
+  const slot = slotOf(state, 't', 'c');
+  assert.equal(pendingOf(slot), 0);
+  assert.doesNotThrow(() => assertWithinCap(slot, 'x', { maxPendingMessages: 2, maxPendingChars: 8000 }));
+  slot.parts.push('aaa');
+  assert.equal(pendingOf(slot), 1);
+  assert.equal(pendingCharsOf(slot), 3);
+  slot.parts.push('bbb');
+  assert.equal(pendingOf(slot), 2);
+  // 第 3 条（count = 2 + 1 = 3 > 2）被拒
+  assert.throws(
+    () => assertWithinCap(slot, 'ccc', { maxPendingMessages: 2, maxPendingChars: 8000 }),
+    /还有 2 条没读完.*上限 2 条.*压成一条/s,
+  );
+  // 字符上限同样拦（上限下限被 clamp 到 200，所以用超 200 字符的正文）
+  assert.throws(
+    () => assertWithinCap(slot, 'x'.repeat(300), { maxPendingMessages: 9, maxPendingChars: 200 }),
+    /不再排队/,
+  );
+  // 在途那条也算「没读完」
+  slot.outstanding = { messageId: 'm', fromSeq: 0 };
+  assert.equal(pendingOf(slot), 3);
+});
+
+test('slotOf：同一对会话共用一个槽，不同发起方各自成槽', () => {
+  const state = { outbox: new Map() };
+  const a1 = slotOf(state, 'target', 'A');
+  const a2 = slotOf(state, 'target', 'A');
+  const b = slotOf(state, 'target', 'B');
+  assert.equal(a1, a2, '同一对会话必须复用同一个槽');
+  assert.notEqual(a1, b, '不同发起方不能合并在一个槽里');
+  assert.notEqual(slotKey('t', 'A'), slotKey('t', 'B'));
+  assert.equal(state.outbox.size, 2);
+});
+
+test('session_send：同一发起方连发 3 条 → 只投 2 次（后两条合并，等前一条跑完再投）', async () => {
+  const { target, send } = makeRunTarget({ turnDelay: 5 });
+  const callerSend = [];
+  const caller = { id: 's1', followup: (m) => callerSend.push(m), whenIdle: async () => {} };
+  const ctx = makeCtx({
+    sessions: [{ sessionId: 's2', cwd: 'D:\\a' }],
+    titles: new Map([['s2', '目标会话']]),
+    agents: new Map([['s1', caller], ['s2', target]]),
+  });
+  await apply(ctx, { replyTimeoutMs: 300, replyPollMs: 10, mergePollMs: 10, mergeMaxHoldMs: 2000 });
+  const def = ctx.__registered.find((d) => d.name === 'session_send');
+
+  const r1 = await def.execute({ session: '目标会话', message: '第一件事' }, { agent: caller });
+  const r2 = await def.execute({ session: '目标会话', message: '第二件事' }, { agent: caller });
+  const r3 = await def.execute({ session: '目标会话', message: '第三件事' }, { agent: caller });
+
+  assert.equal(r1.delivered, true, '槽空 → 第一条立刻投');
+  assert.equal(send.length, 1);
+  assert.equal(send[0].content[0].text, '第一件事');
+  assert.equal(r2.delivered, false, '对方还没跑完 → 进发件箱');
+  assert.equal(r3.delivered, false);
+  assert.equal(r2.pending, 2, '在途 1 + 攒 1');
+  assert.equal(r3.pending, 3, '在途 1 + 攒 2');
+  assert.match(r3.note, /发件箱/);
+
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(send.length, 2, '后两条合并成一条，不多占一轮');
+  const merged = send[1].content[0].text;
+  assert.match(merged, /连续发出的 2 条/);
+  assert.match(merged, /第二件事/);
+  assert.match(merged, /第三件事/);
+  assert.ok(merged.indexOf('第二件事') < merged.indexOf('第三件事'));
+});
+
+test('session_send：积压超上限 → 拒绝第 N 条；超时兜底强投不留悬空', async () => {
+  // runs=false：目标永远不跑，模拟「对方慢了」
+  const { target, send } = makeRunTarget({ runs: false });
+  const caller = { id: 's1', followup() {}, whenIdle: async () => {} };
+  const ctx = makeCtx({
+    sessions: [{ sessionId: 's2', cwd: 'D:\\a' }],
+    titles: new Map([['s2', '目标会话']]),
+    agents: new Map([['s1', caller], ['s2', target]]),
+  });
+  await apply(ctx, {
+    replyTimeoutMs: 300,
+    replyPollMs: 10,
+    mergePollMs: 10,
+    mergeMaxHoldMs: 60, // 兜底窗口压到 60ms，避免测试里留长定时器
+    maxPendingMessages: 2,
+  });
+  const def = ctx.__registered.find((d) => d.name === 'session_send');
+  const r1 = await def.execute({ session: '目标会话', message: '第1条' }, { agent: caller });
+  const r2 = await def.execute({ session: '目标会话', message: '第2条' }, { agent: caller });
+  const r3 = await def.execute({ session: '目标会话', message: '第3条' }, { agent: caller });
+  assert.equal(r1.delivered, true);
+  assert.equal(r2.delivered, false);
+  assert.equal(r3.delivered, false);
+  // 上限 2：在途 1 + 攒 2 = 3 → 第 4 条必须被拒
+  await assert.rejects(
+    () => def.execute({ session: '目标会话', message: '第4条' }, { agent: caller }),
+    /还有 3 条没读完.*压成一条/s,
+  );
+  // 兜底：到 mergeMaxHoldMs 强制投一次，内容不会永远压在槽里
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(send.length, 2, '在途 1 条 + 兜底强投合并 1 条');
+  const forced = send[1].content[0].text;
+  assert.match(forced, /第2条/);
+  assert.match(forced, /第3条/);
+  assert.doesNotMatch(forced, /第4条/, '被拒的那条不许偷偷入槽');
+});
+
+test('session_send：不同发起方各自成槽，不会被合并到别人的消息里', async () => {
+  const { target, send } = makeRunTarget({ turnDelay: 5 });
+  const a = { id: 's1', followup() {}, whenIdle: async () => {} };
+  const b = { id: 's3', followup() {}, whenIdle: async () => {} };
+  const ctx = makeCtx({
+    sessions: [{ sessionId: 's2', cwd: 'D:\\a' }],
+    titles: new Map([['s2', '目标会话']]),
+    agents: new Map([['s1', a], ['s3', b], ['s2', target]]),
+  });
+  await apply(ctx, { replyTimeoutMs: 200, replyPollMs: 10, mergePollMs: 10, mergeMaxHoldMs: 2000 });
+  const def = ctx.__registered.find((d) => d.name === 'session_send');
+  await def.execute({ session: '目标会话', message: 'A 的第一条' }, { agent: a });
+  const a2 = await def.execute({ session: '目标会话', message: 'A 的第二条' }, { agent: a });
+  const b1 = await def.execute({ session: '目标会话', message: 'B 的活儿' }, { agent: b });
+  assert.equal(a2.delivered, false, 'A 的第二条要等 A 的在途那条');
+  assert.equal(b1.delivered, true, 'B 有自己的空槽，不该被 A 的事卡住');
+  assert.equal(b1.merged, 0);
+  assert.equal(send.length, 2);
+  assert.equal(send[1].content[0].text, 'B 的活儿');
+  assert.doesNotMatch(send[1].content[0].text, /A 的/);
+});
+
