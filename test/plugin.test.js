@@ -888,3 +888,92 @@ test('session_send：不同发起方各自成槽，不会被合并到别人的�
   assert.doesNotMatch(send[1].content[0].text, /A 的/);
 });
 
+// 负向回归（2026-12-07）：槽满 + 目标离线 → pumpSlot 兜底强投失败后退出，槽里内容留着；
+// 目标恢复在线后，容量检查若排在放行之前，这条会话会被永久拒绝，而错误提示说的
+// 「等对方跑完这轮再发」此时根本不成立（那一轮早跑完了）。修法是先放行再判限额。
+test('session_send：槽满且放行循环已退出 → 目标恢复在线后能继续发，不被永久拒绝', async () => {
+  const { target, send } = makeRunTarget({ turnDelay: 10 });
+  const caller = { id: 's1', followup() {}, whenIdle: async () => {} };
+  let online = true;
+  const ctx = makeCtx({
+    sessions: [{ sessionId: 's2', cwd: 'D:\\a' }],
+    titles: new Map([['s2', '目标会话']]),
+    agents: new Map([['s1', caller], ['s2', target]]),
+  });
+  ctx.agents.get = (id) => (id === 's2' ? (online ? target : undefined) : id === 's1' ? caller : undefined);
+  ctx.agents.resume = async () => {
+    throw new Error('目标会话不在线');
+  };
+  await apply(ctx, {
+    replyTimeoutMs: 200,
+    replyPollMs: 10,
+    mergePollMs: 5,
+    mergeMaxHoldMs: 15, // 兜底窗口压短，让放行循环在测试内就跑完并退出
+    maxPendingMessages: 1,
+  });
+  const def = ctx.__registered.find((d) => d.name === 'session_send');
+
+  const r1 = await def.execute({ session: '目标会话', message: '第1条' }, { agent: caller });
+  assert.equal(r1.delivered, true, '槽空 → 立刻投');
+  const r2 = await def.execute({ session: '目标会话', message: '第2条' }, { agent: caller });
+  assert.equal(r2.delivered, false, '第1条还没跑完 → 第2条进发件箱');
+  assert.equal(r2.pending, 2);
+
+  online = false; // 目标掉线：放行循环兜底强投失败后退出，槽里留 1 条
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(send.length, 1, '离线期间不许再多投一条');
+
+  online = true; // 恢复在线，且第1条那一轮早已跑完
+  const r3 = await def.execute({ session: '目标会话', message: '第3条' }, { agent: caller });
+  assert.equal(send.length, 2, '应当先把槽里那条放行，而不是直接拒绝新消息');
+  assert.equal(send[1].content[0].text, '第2条');
+  assert.equal(r3.delivered, false, '第3条要等第2条那一轮跑完再投');
+
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(
+    send.some((m) => m.content[0].text.includes('第3条')),
+    '被接受的新消息最终也要真投出去',
+  );
+});
+
+// 同一病灶的字符配额版：槽里待投正文正好占满字符上限时，
+// 「把内容压短再发」无解（任何非空正文都会超限）；先放行才能腾出配额。
+test('session_send：字符配额被待投正文占满 → 先放行再入槽，而不是永远「压短再发」', async () => {
+  const { target, send } = makeRunTarget({ turnDelay: 10 });
+  const caller = { id: 's1', followup() {}, whenIdle: async () => {} };
+  let online = true;
+  const ctx = makeCtx({
+    sessions: [{ sessionId: 's2', cwd: 'D:\\a' }],
+    titles: new Map([['s2', '目标会话']]),
+    agents: new Map([['s1', caller], ['s2', target]]),
+  });
+  ctx.agents.get = (id) => (id === 's2' ? (online ? target : undefined) : id === 's1' ? caller : undefined);
+  ctx.agents.resume = async () => {
+    throw new Error('目标会话不在线');
+  };
+  await apply(ctx, {
+    replyTimeoutMs: 200,
+    replyPollMs: 10,
+    mergePollMs: 5,
+    mergeMaxHoldMs: 15,
+    maxPendingChars: 200,
+  });
+  const def = ctx.__registered.find((d) => d.name === 'session_send');
+
+  await def.execute({ session: '目标会话', message: '第1条' }, { agent: caller });
+  const full = 'x'.repeat(200); // 正好等于字符上限
+  const r2 = await def.execute({ session: '目标会话', message: full }, { agent: caller });
+  assert.equal(r2.delivered, false);
+
+  online = false;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(send.length, 1);
+
+  online = true;
+  // 槽里 200 字符 → 旧逻辑下任何非空正文都会被拒，且「压短」也腾不出空间
+  const r3 = await def.execute({ session: '目标会话', message: '就一个字' }, { agent: caller });
+  assert.equal(send.length, 2, '应当先放行占满配额的那条');
+  assert.equal(send[1].content[0].text, full);
+  assert.equal(r3.delivered, false);
+});
+
