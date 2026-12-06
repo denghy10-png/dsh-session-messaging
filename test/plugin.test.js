@@ -759,7 +759,7 @@ test('joinParts：单条原样透传，多条加分段标题并要求「后一�
   assert.equal(joinParts(['只有一条', '   ']), '只有一条');
 });
 
-test('assertWithinCap：超条数/字符上限直接拒绝，错误里给出上限与「压成一条」', () => {
+test('assertWithinCap：超条数/字符上限直接拒绝，错误里分别给出「等对方跑完」与「压短」', () => {
   const state = { outbox: new Map() };
   const slot = slotOf(state, 't', 'c');
   assert.equal(pendingOf(slot), 0);
@@ -772,14 +772,14 @@ test('assertWithinCap：超条数/字符上限直接拒绝，错误里给出上�
   // 第 3 条（count = 2 + 1 = 3 > 2）被拒
   assert.throws(
     () => assertWithinCap(slot, 'ccc', { maxPendingMessages: 2, maxPendingChars: 8000 }),
-    /还有 2 条没读完.*上限 2 条.*压成一条/s,
+    /槽里已有 2 条待投.*上限 2 条.*等对方跑完/s,
   );
   // 字符上限同样拦（上限下限被 clamp 到 200，所以用超 200 字符的正文）
   assert.throws(
     () => assertWithinCap(slot, 'x'.repeat(300), { maxPendingMessages: 9, maxPendingChars: 200 }),
-    /不再排队/,
+    /超过上限 200 字符.*压短/,
   );
-  // 在途那条也算「没读完」
+  // 在途那条也算进计数
   slot.outstanding = { messageId: 'm', fromSeq: 0 };
   assert.equal(pendingOf(slot), 3);
 });
@@ -855,7 +855,7 @@ test('session_send：积压超上限 → 拒绝第 N 条；超时兜底强投不
   // 上限 2：在途 1 + 攒 2 = 3 → 第 4 条必须被拒
   await assert.rejects(
     () => def.execute({ session: '目标会话', message: '第4条' }, { agent: caller }),
-    /还有 3 条没读完.*压成一条/s,
+    /上限 2 条.*等对方跑完/s,
   );
   // 兜底：到 mergeMaxHoldMs 强制投一次，内容不会永远压在槽里
   await new Promise((r) => setTimeout(r, 250));
